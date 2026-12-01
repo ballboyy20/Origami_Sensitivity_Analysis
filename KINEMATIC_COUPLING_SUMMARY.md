@@ -1,6 +1,6 @@
 # Kinematic Coupling Placement — Findings & Roadmap
 
-Branch: `Kinematic-Coupling-Placement`. Last updated: 2026-11-25.
+Branch: `Kinematic-Coupling-Placement`. Last updated: 2026-12-01.
 
 This document tracks the coupling *placement* and *orientation*
 optimization work (`RigidBodyModel.py`, `coupling_optimizer.py`, and
@@ -394,9 +394,10 @@ the final set can't reach full rank.
 | `forward_greedy_gore.py`, `forward_greedy_full_gore.py` | Gore greedy runs |
 | `full_flasher_system.py` | Whole flasher: hub + 5 gores (26 bodies, target rank 150), 24 cyclic orbit candidates with tied angles |
 | `flasher_timing.py`, `flasher_bnb.py` | Full-flasher per-solve timing check; full-flasher B&B (`allv`, `mixed`) and swap search only (`swap`), MOSEK only (§7.19, §7.20) |
+| `flasher_bound_sample.py` | Random-sample leaf bounds for the all-V flasher: floor on complete-B&B time vs. incumbent (§7.20) |
 | `polish_birdsfoot_champion.py`, `two_panel_six_sites.py`, `birdsfoot_six_sites.py` | 2026-10-13 experiments |
 | `two_panel_swap_validation.py`, `birdsfoot_swap_validation.py` | 2026-10-20 swap-search validations |
-| `branch_and_bound.py` | B&B prototype (`BranchAndBound`), `verify_symmetry`, `reflect` |
+| `branch_and_bound.py` | B&B prototype (`BranchAndBound`; progress log reports the share of designs still open), `verify_symmetry`, `reflect` |
 | `bnb_validation.py` | B&B validation against exhaustive ground truth |
 | `arc_refine.py`, `test_arc_refine.py` | Arc-restricted leaf bounds and refinement (`LeafRefiner`); soundness tests |
 | `moment_leaf_bound.py`, `moment_leaf_test.py` | Moment relaxations of a leaf: `MomentLeafRelaxation` (order 1/2), `LinearMultiplierRelaxation`; worst-leaf test |
@@ -1792,6 +1793,50 @@ bound solves per neighbourhood, so run one-swap passes first.
 Planned run (lab machine, after check E of
 `test_riemannian_gradient_sampling.py` passes there):
 `python -u flasher_bnb.py swap --incumbent 0,3,5,6,7,8,10,11,12,14,17,19,21,22,23`.
+
+**How long would a complete flasher B&B take? (2026-12-01)** Rough
+estimates from the saved runs, no new solves:
+
+- **How far the all-V run got.** The search is depth-first. Across all
+  677 evaluated leaves, 9 decisions never changed (orbits 0, 14, 17,
+  21, 22, 23 always in; 2, 18, 20 always out). So after 19.6 h it was
+  still inside one top-level branch, with the other sides of those 9
+  decisions mostly still on the stack (stack ~14 at the stop). If those
+  sides were as large as what was searched, the total is ~2⁹ × 19.6 h,
+  about a year. Crude, since the unexplored sides start on the
+  lower-bound side and may prune faster.
+- **A floor.** A node's relaxation contains every leaf below it, so its
+  bound is at least each leaf's bound (up to reference-angle and solver
+  differences). Every full-rank leaf whose margined bound beats the
+  incumbent must therefore be evaluated. In the all-V run, 41% of the
+  1,050 full-rank leaves seen have bounds above 8.571e-4 (median leaf
+  bound 8.99e-4); in the mixed run, 1%. Those leaves come from the
+  high-bound branch, so 41% overstates the share over all 1.3M sets.
+  The run averaged ~104 s per evaluated leaf (70,504 s / 677, node work
+  included): a 1% share would mean ~11,000 leaves, ~13 days; 5%, ~2
+  months.
+- **Mixed can't finish**: 1.1 × 10¹³ typed designs with 30 rows per
+  gore. The mixed result will be best found, uncertified.
+
+Two tools to measure this instead of guessing:
+
+- **`flasher_bound_sample.py`** (lab machine, MOSEK, ~25–40 min): leaf
+  bounds of 1,000 uniform random all-V sets, computed as B&B does
+  (margin included; failed SDPs count as unprunable). It reports the
+  unprunable share p with a Wilson 95% interval at incumbent levels
+  6.5e-4 to 1.3e-3, the implied leaves and days at 104 s per leaf, and
+  the incumbent needed for the floor to fit in 1, 2 and 7 days. Writes
+  `results/flasher_bound_sample_{summary.txt,results.json}` every 50
+  sets. Checked with mocked bounds on the laptop.
+- **B&B progress line**: every log line now ends with `open X% of
+  designs`, the share of all complete designs (exact row budget, at
+  most one per site; cut / symmetry / rank rules ignored) still under
+  unexplored nodes. The result dict also gains `n_designs` and
+  `open_fraction`. Checked: the root count is C(24, 15) = 1,307,504 for
+  all-V and 11,324,663,661,344 for mixed; it matches the 336 enumerated
+  designs on the two-panel 6-site system, where the B&B still finds
+  0.017142 and ends at 0% open. The share is by designs, not time:
+  subtrees pruned near the top close large shares quickly.
 
 Results: `results/flasher_bnb_{allv,mixed}_{results.json,summary.txt}`
 and `.log`.

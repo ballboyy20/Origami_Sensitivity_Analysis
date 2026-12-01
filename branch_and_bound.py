@@ -298,6 +298,37 @@ class BranchAndBound:
                 pick[s] = i
         return r_fa, r_fa + int(sum(self.rows[i] for i in pick.values())), sorted(pick.values())
 
+    def _n_completions(self, fa, und):
+        """Number of complete designs consistent with a node: forced_active
+        plus at most one undecided candidate per free site, exactly the row
+        budget. Ignores the cut / symmetry / rank rules -- it measures the
+        node's share of the design space, for progress reporting only."""
+        need = self.budget - int(sum(self.rows[i] for i in fa))
+        if need < 0:
+            return 0
+        taken = {int(self.site_of[i]) for i in fa}
+        by_site = {}
+        for i in und:
+            s = int(self.site_of[i])
+            if s not in taken:
+                by_site.setdefault(s, []).append(int(self.rows[i]))
+        ways = [1] + [0] * need          # ways[t]: choices so far using t rows
+        for rs in by_site.values():
+            new = ways[:]                # the site left empty
+            for r in rs:
+                for t in range(r, need + 1):
+                    new[t] += ways[t - r]
+            ways = new
+        return ways[need]
+
+    def _open_fraction(self, nodes, n_total):
+        """Share of the design space still under the given (fa, fi) nodes."""
+        n = 0
+        for fa, fi in nodes:
+            und = [i for i in range(self.m) if i not in fa and i not in fi]
+            n += self._n_completions(fa, und)
+        return n / n_total if n_total else 0.0
+
     def _cut_ok(self, fa, und):
         # All rules assume exact constraint (rows == target_rank); skip
         # them otherwise rather than prune something valid.
@@ -395,6 +426,9 @@ class BranchAndBound:
 
         root_fi = sorted({j for i in self.fixed_active for j in self.siblings[i]})
         stack = [(tuple(self.fixed_active), tuple(root_fi))]   # (forced_active, forced_inactive)
+        n_designs = self._n_completions(              # root count (progress reporting)
+            stack[0][0], [i for i in range(self.m)
+                          if i not in stack[0][0] and i not in stack[0][1]])
         while stack and st['nodes'] < max_nodes:
             if max_sec is not None and time.perf_counter() - t0 > max_sec:
                 break
@@ -407,7 +441,9 @@ class BranchAndBound:
                       f"stack {len(stack)}, depth {len(fa) + len(fi)}, incumbent "
                       f"{inc_lam:.6f}, leaves evaluated {st['leaves_evaluated']}{n_scr}, "
                       f"pruned bound/sym/rank/cut {st['pruned_bound']}/"
-                      f"{st['pruned_symmetry']}/{st['pruned_rank']}/{st['pruned_cut']}",
+                      f"{st['pruned_symmetry']}/{st['pruned_rank']}/{st['pruned_cut']}, "
+                      f"open {100 * self._open_fraction(stack + [(fa, fi)], n_designs):.4g}% "
+                      f"of designs",
                       flush=True)
             und = [i for i in range(self.m) if i not in fa and i not in fi]
 
@@ -503,6 +539,7 @@ class BranchAndBound:
             stack.extend([off, on] if z[j] >= 0.5 else [on, off])
 
         complete = not stack
+        open_fraction = self._open_fraction(stack, n_designs)
 
         # Screen recheck: full evaluation of the most promising screened
         # leaves. Can only raise the incumbent; the bound-based certificate
@@ -541,5 +578,6 @@ class BranchAndBound:
                     evaluated_leaves=[dict(active=s, bound=b, lambda_min=l, screened=sc,
                                            **({'error': er} if er else {}))
                                       for s, b, l, sc, er in evaluated_leaves],
-                    screen_rechecks=rechecks,
+                    screen_rechecks=rechecks, n_designs=n_designs,
+                    open_fraction=open_fraction,
                     elapsed_sec=time.perf_counter() - t0)
