@@ -78,7 +78,11 @@ validated soundly, and reported honestly.
   (§7.20). **Those values were underestimates**: on cyclic designs
   λ_min is often an exact symmetry-forced pair, which the evaluator
   rejected as degenerate. Patched 2026-11-25; the all-V best now
-  evaluates to **8.571e-4** (+8.4%) (§7.20).
+  evaluates to 7.8–8.6e-4 (best of 20 restarts 8.571e-4; a typical
+  best-of-5 is ~8.15e-4, +3%) (§7.20). Because one evaluation is only
+  good to ~±5% here, swap search now confirms a move with 10 extra
+  restarts and needs a 2% gain; a swap-only run from that design is
+  ready for the lab machine (§7.20).
 - **Soundness flag resolved: solver tolerance, not a modelling error**
   (§7.18). On the single gore, default Clarabel returns
   "optimal_inaccurate" on 212 of 216 sets and underestimates the bound by
@@ -384,12 +388,12 @@ the final set can't reach full rank.
 | `bound_and_evaluate.py` | Split-responsibility pipeline, multistart, polish hook |
 | `log_product_polish.py` | Stage-2 polish |
 | `forward_greedy_topology.py` | Forward greedy; birds-foot run |
-| `swap_search.py` | One-swap local search with optional two-swap escape (`swap_search`, `two_swap=True`) and the cached, per-set-seeded `SetEvaluator` |
+| `swap_search.py` | One-swap local search with optional two-swap escape (`swap_search`, `two_swap=True`), optional confirmation restarts before accepting a move (`confirm_restarts`, §7.20) and the cached, per-set-seeded `SetEvaluator` |
 | `single_gore_soundness.py` | Bound-only soundness audit of the single-gore sweep: both bounds on every feasible set, exact re-solves (Clarabel / SCS / MOSEK) and a three-way λ_min check on violators; `--reverdict` (§7.18) |
 | `dxf_to_panels.py`, `gore_system_common.py`, `flasher_gore_system.py`, `full_flasher_gore_system.py` | DXF geometry loading and gore systems |
 | `forward_greedy_gore.py`, `forward_greedy_full_gore.py` | Gore greedy runs |
 | `full_flasher_system.py` | Whole flasher: hub + 5 gores (26 bodies, target rank 150), 24 cyclic orbit candidates with tied angles |
-| `flasher_timing.py`, `flasher_bnb.py` | Full-flasher per-solve timing check; full-flasher B&B (`allv`, `mixed`), MOSEK only (§7.19) |
+| `flasher_timing.py`, `flasher_bnb.py` | Full-flasher per-solve timing check; full-flasher B&B (`allv`, `mixed`) and swap search only (`swap`), MOSEK only (§7.19, §7.20) |
 | `polish_birdsfoot_champion.py`, `two_panel_six_sites.py`, `birdsfoot_six_sites.py` | 2026-10-13 experiments |
 | `two_panel_swap_validation.py`, `birdsfoot_swap_validation.py` | 2026-10-20 swap-search validations |
 | `branch_and_bound.py` | B&B prototype (`BranchAndBound`), `verify_symmetry`, `reflect` |
@@ -1688,14 +1692,15 @@ committed). The leaf is `[0,8,10,12,15,19,25,27,32,33,37,47,51,55,58,64,69]`
     or resampled, so the Riemannian search keeps to the θ region where a
     rotation-invariant mode is lowest (24 of 40 random starts for the
     all-V best were rejected). Confirmed below: the all-V best was
-    underestimated by 8%.
+    underestimated, by ~3% for a typical best-of-5 (see the noise
+    check below).
 - **Fix options**: treat a pair as simple when it is symmetry-forced
   (done, below), or solve per irrep with the cyclic-symmetry
   (Bloch-wave) block reduction of §8.5, which removes the pairs entirely
   and also speeds up eigen and SDP solves (not done; worth it only for
   more flasher B&B or more gores).
 
-**Patch (2026-11-25, uncommitted at time of writing):**
+**Patch (2026-11-25, commit `3ad2650`):**
 
 - `riemannian_gradient_sampling.eval_lambda_min_and_grad`: when λ_min is
   tied with the eigenvalue(s) *above* it, form V^T dK_k V over the tied
@@ -1724,7 +1729,7 @@ committed). The leaf is `[0,8,10,12,15,19,25,27,32,33,37,47,51,55,58,64,69]`
 
 | set | 11/24 run | patched |
 |---|---|---|
-| all-V best `[0,3,5,6,7,8,10,11,12,14,17,19,21,22,23]` | 7.904e-4 | **8.571e-4 (+8.4%)**, 1 start failure |
+| all-V best `[0,3,5,6,7,8,10,11,12,14,17,19,21,22,23]` | 7.904e-4 | **8.571e-4**, 1 start failure (best of 20; see noise check) |
 | mixed best `F-T VF- V-V -VV T-- T-F VT- V-F` | 6.701e-4 | 6.632e-4 (different restart draws), 0 failures |
 | mixed recheck leaf (bound 7.72e-4) | 0.0 (screened 4.697e-4) | **5.120e-4**, 0 failures |
 | other 5 zero-scored leaves (3 all-V, 2 mixed) | 0.0 | still fail (near-mechanisms, below) |
@@ -1733,6 +1738,16 @@ committed). The leaf is `[0,8,10,12,15,19,25,27,32,33,37,47,51,55,58,64,69]`
   all-V best: rejecting every start where a pair is lowest kept the
   search out of part of θ-space. Every flasher value from before the
   patch (§7.19, §7.20) should be treated as a lower estimate.
+- **Restart noise is large on the flasher.** 15 more restarts of the
+  all-V best (new seed, 0 start failures, ~83 s each here) gave
+  7.06–8.17e-4; 8.571e-4 is the best of all 20. Resampling best-of-5
+  from them: median 8.15e-4, 10th percentile 7.86e-4, min 7.80e-4. So
+  one best-of-5 evaluation of a set is only good to ~±5%, and the
+  +8.4% over 7.904e-4 is partly luck (typical gain ~3%). Swap search
+  accepts a move on a 1e-4 relative improvement, so on the flasher it
+  will accept noise unless the threshold or restart count goes up.
+  **Fixed 2026-11-25** (see "Swap search made noise-aware" below).
+
 - **The 5 remaining zero leaves are a different case: near-mechanisms.**
   At random starts, at the reference angles and near them, λ_7 is
   1e-12 to 1e-9 (vs. ~1e-4 for good designs). They pass
@@ -1743,6 +1758,40 @@ committed). The leaf is `[0,8,10,12,15,19,25,27,32,33,37,47,51,55,58,64,69]`
   1.04e-3 SDP bounds are just loose (not a soundness problem). The
   misleading part is the label: they surface as `MultiplicityError`, not
   as rank deficiency.
+
+**Swap search made noise-aware (2026-11-25).** Two changes before the
+flasher swap search:
+
+- **Confirmation restarts** (`swap_search(confirm_restarts=N,
+  max_confirm=3)`, `SetEvaluator.confirm`). The current design and a
+  winning swap each get N extra restarts (own per-set seed, salt 3,
+  cached). A swap is accepted only if its best of 5 + N beats the
+  current design's best of 5 + N by `improve_rel_tol`. Equal budgets on
+  both sides stop a swap winning just because it was the luckiest of
+  many best-of-5 draws. Bound pruning uses the confirmed current value,
+  so it stays rigorous. If the top improving swap fails confirmation,
+  the next is tried, up to 3 per neighbourhood. N = 0 (default) is the
+  old behaviour exactly.
+- **`flasher_bnb.py swap`**: swap search only, no B&B, from
+  `--incumbent` (or the usual random start). New flags for all parts:
+  `--swap-tol` (default 0.02), `--confirm-restarts` (default 10, ~14 min
+  per confirmation at ~83 s per restart) and `--two-swap`. `allv`/`mixed`
+  with `--incumbent` still skip the swap search. Saves
+  `results/flasher_bnb_swap_{summary.txt,results.json}` and `.log`; the
+  final θ is saved too.
+
+Checks (laptop, no MOSEK, so not on the flasher): birds-foot from the
+96.8% trap with the defaults stops at the same 0.008969 as before; with
+N = 3, tol 2% it confirms the start and stops there too. With N = 3,
+tol 2% and two-swap it confirms and accepts the 2-swap [4, 10] → [3, 6]
+to the champion 0.009263 (+3.3%), then stops (2 confirmations, 420 s
+vs. 234 s without two-swap). The CLI parses. Two-swap on
+the flasher still has no one-restart screen: 3,780 moves, ~1.5 h of
+bound solves per neighbourhood, so run one-swap passes first.
+
+Planned run (lab machine, after check E of
+`test_riemannian_gradient_sampling.py` passes there):
+`python -u flasher_bnb.py swap --incumbent 0,3,5,6,7,8,10,11,12,14,17,19,21,22,23`.
 
 Results: `results/flasher_bnb_{allv,mixed}_{results.json,summary.txt}`
 and `.log`.
@@ -1972,8 +2021,10 @@ for the week of 11/30.*
 - **Flasher B&B throughput** (§7.19, §7.20): measured 23.8 s per node
   (all-V) and 7.8 s (mixed) over 19 h, with weak pruning; neither run
   finishes. The false multiplicity alarm is patched (§7.20), so earlier
-  flasher runs underestimated λ_min. Next: swap search (one- and
-  two-swap) from the all-V best (now 8.571e-4), and a mixed run seeded with that design lifted, so mixed has to
+  flasher runs underestimated λ_min. Next: swap search (one-swap
+  passes first, two-swap only once it has a one-restart screen) from
+  the all-V best (8.571e-4 best of 20) with `flasher_bnb.py swap`
+  (confirmation restarts, 2% tol; built 2026-11-25, §7.20), and a mixed run seeded with that design lifted, so mixed has to
   beat the best known all-V design rather than the old one. Report the
   best design found, uncertified, with an unscreened re-evaluation.
 - **Housekeeping**: independent child RNG per restart (§6.3; deferred
@@ -2014,7 +2065,7 @@ ends with a check that says it's done. Status (updated 2026-11-19):
 | 7 | Tue 11/17 | Arms: candidate generation (fixed arm lengths, contacts on the neighbor, any face orientation via `ref_dir`); arm compliance in the row weights, w = 1/(1/k_contact + 1/k_arm). | Arm contact on two-panel matches a hand calculation; rank and gauge checks pass; arm sites are ordinary candidates. | ➡️ Moved to §8.6 (11/18). |
 | 8 | Wed 11/18 | Arm experiments on two-panel and birds-foot, with and without arms; sweep `length_scale` and k_arm. | When arms win, and by how much, logged. | ➡️ Moved to §8.6 (11/18). |
 | 9 | Thu 11/19 | Build the flasher test system from the DXF: a repeated subset (2–3 assembled gores) with all candidate types (no arm sites; §8.6). | System loads; panel and crease counts checked; rotational symmetry permutations verified. | ✅ Done 11/18, as the whole flasher (hub + 5 gores, `full_flasher_system.py`) rather than 2–3 gores; timing check: MOSEK required (§7.19). |
-| 10 | Fri 11/20 | Flasher selection with cyclically symmetric designs enforced (the same choice in every gore): greedy + swap incumbent, then B&B or the Day 3 fallback. | Exactly constrained design with certified bound and gap, or a record of where it stopped scaling. | 🟡 All-V incumbent 6.56e-4 from swap search (2 passes, 2.2 h). First B&B run crashed on a MOSEK stall; fixed 11/19. Rerun 11/23–24 (19 h cap, incomplete): all-V best **7.904e-4** (+20.5%), mixed best 6.701e-4; no certificate (§7.20). |
+| 10 | Fri 11/20 | Flasher selection with cyclically symmetric designs enforced (the same choice in every gore): greedy + swap incumbent, then B&B or the Day 3 fallback. | Exactly constrained design with certified bound and gap, or a record of where it stopped scaling. | 🟡 All-V incumbent 6.56e-4 from swap search (2 passes, 2.2 h). First B&B run crashed on a MOSEK stall; fixed 11/19. Rerun 11/23–24 (19 h cap, incomplete): all-V best **7.904e-4** (+20.5%), mixed best 6.701e-4; no certificate (§7.20). 11/25: symmetric-pair multiplicity false alarm patched (all-V best re-evaluates to 8.571e-4, best of 20); swap search made noise-aware and `flasher_bnb.py swap` added, swap run pending on the lab machine (§7.20). |
 | 11 | Mon 11/23 | Scale the flasher up: more gores, or the cyclic-symmetry (Bloch-wave) reduction of §8.5 if time allows. Final evaluation (5 restarts, optional polish). | Best flasher design evaluated; trend with gore count recorded. | ⬜ Not started |
 | 12 | Tue 11/24 | Figures and write-up: Status, §4, §7, roadmap. | Results committed; this doc reflects what's done and what's open. | ⬜ Not started |
 

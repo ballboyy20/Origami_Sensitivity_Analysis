@@ -36,6 +36,16 @@ matter which path reaches it, and results are cached. The improvement
 threshold (default 1e-4 relative) sits above the best-of-5 restart noise
 measured in sec 7.2 (<= 1.1e-5), so noise can't drive a swap.
 
+That does NOT hold on the whole flasher (sec 7.20): best-of-5 values of
+one set spread by about +-5%, so a raw 1e-4 test would accept noise.
+confirm_restarts=N (default 0 = off, identical to before) re-runs N
+extra restarts (separate per-set seed) on the current design and on an
+improving swap before accepting it, and compares best-of-(5 + N) with
+best-of-(5 + N) -- the same budget on both sides, so the winner of a
+pass can't win just by being the luckiest of many best-of-5 draws. Use
+it together with a larger improve_rel_tol (flasher_bnb.py: N = 10,
+tol 2%).
+
 No global guarantee: the result is a 1-swap local optimum. Combined with
 a root bound it gives a bracket, not a proof.
 
@@ -58,7 +68,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 from sdp_topology_bound import bound_node, build_coupling_registry
-from bound_and_evaluate import bound_and_evaluate
+from bound_and_evaluate import bound_and_evaluate, riemannian_multistart
 from riemannian_gradient_sampling import MultiplicityError
 
 
@@ -91,7 +101,9 @@ class SetEvaluator:
         self._bound_cache = {}
         self._eval_cache = {}
         self._screen_cache = {}    # one-restart results that fell below a floor
+        self._confirm_cache = {}   # (key, n_extra) -> confirmed result
         self.n_bound_calls = 0
+        self.n_confirm_calls = 0
         self.n_eval_calls = 0      # Riemannian evaluations started (incl. screened)
         self.n_screened = 0        # of those, stopped after one restart
 
@@ -166,12 +178,53 @@ class SetEvaluator:
             self._eval_cache[key] = res
         return res
 
+    def confirm(self, active, n_extra):
+        """Full evaluation of `active` plus n_extra more Riemannian restarts
+        (own per-set seed, salt 3): the result of evaluate() with
+        lambda_min / theta / gap replaced by the best over all 5 + n_extra
+        restarts. Adds 'n_restarts_total' and 'lambda_min_unconfirmed'
+        (the best-of-5 value). Infeasible sets, angle-free sets (exact) and
+        n_extra <= 0 return evaluate() unchanged. If the extra restarts
+        fail on multiplicity, the best-of-5 value stands."""
+        key = tuple(sorted(int(i) for i in active))
+        base = self.evaluate(key)
+        if (not base['feasible'] or n_extra <= 0 or
+                all(getattr(self.system.couplings[i], 'kind', 'vgroove') != 'vgroove'
+                    for i in key)):
+            return base
+        ck = (key, int(n_extra))
+        if ck in self._confirm_cache:
+            return self._confirm_cache[ck]
+        _, t, ref = self.bound(key)
+        self.n_confirm_calls += 1
+        res = dict(base, n_restarts_total=self.n_restarts + int(n_extra),
+                   lambda_min_unconfirmed=base['lambda_min'])
+        try:
+            r = riemannian_multistart(self.system, list(key), self.length_scale,
+                                      self.target_rank, ref, int(n_extra),
+                                      self._rng(key, 3))
+            if r['lambda_min'] > base['lambda_min']:
+                res.update(lambda_min=r['lambda_min'], theta=r['theta'],
+                           gap=None if t is None else t - r['lambda_min'])
+        except MultiplicityError:
+            res['confirm_error'] = 'multiplicity'
+        self._confirm_cache[ck] = res
+        return res
 
-def _best_move(evaluator, current, moves, threshold, bounded, evaluated):
+
+def _best_move(evaluator, current, moves, threshold, bounded, evaluated,
+               confirm=None, max_confirm=3):
     """Best-improvement step over `moves` (iterable of (outs, ins) tuples):
     bound-screen every move, then evaluate survivors best-bound-first until
     no remaining bound can beat the best achieved value. Returns
-    (best, stats): best is (result, outs, ins, trial) or None."""
+    (best, stats): best is (result, outs, ins, trial) or None.
+
+    confirm: None (accept the best best-of-5 value above `threshold`), or
+    a function set -> confirmed result (SetEvaluator.confirm with the extra
+    restarts bound in). The evaluated moves above `threshold` are then
+    confirmed in descending best-of-5 order, at most max_confirm of them,
+    and the first whose confirmed value still beats `threshold` is
+    returned. Adds 'n_confirmed' / 'n_confirm_rejected' to stats."""
     candidates, n_moves, n_infeasible, n_pruned = [], 0, 0, 0
     for outs, ins in moves:
         n_moves += 1
@@ -186,7 +239,7 @@ def _best_move(evaluator, current, moves, threshold, bounded, evaluated):
             candidates.append((b, outs, ins, trial))
 
     candidates.sort(key=lambda c: -c[0])
-    best, n_evaluated = None, 0
+    best, n_evaluated, improving = None, 0, []
     for b, outs, ins, trial in candidates:
         best_lam = best[0]['lambda_min'] if best else threshold
         if b <= best_lam:
@@ -195,14 +248,30 @@ def _best_move(evaluator, current, moves, threshold, bounded, evaluated):
         n_evaluated += 1
         r = evaluator.evaluate(trial)
         evaluated.add(tuple(trial))
+        if r['feasible'] and r['lambda_min'] > threshold:
+            improving.append((r, outs, ins, trial))
         if r['feasible'] and r['lambda_min'] > best_lam:
             best = (r, outs, ins, trial)
-    return best, dict(n_swaps=n_moves, n_infeasible=n_infeasible,
-                      n_pruned_by_bound=n_pruned, n_evaluated=n_evaluated)
+    stats = dict(n_swaps=n_moves, n_infeasible=n_infeasible,
+                 n_pruned_by_bound=n_pruned, n_evaluated=n_evaluated)
+    if confirm is None:
+        return best, stats
+
+    improving.sort(key=lambda c: -c[0]['lambda_min'])
+    best, n_confirmed, n_rejected = None, 0, 0
+    for r, outs, ins, trial in improving[:max_confirm]:
+        n_confirmed += 1
+        rc = confirm(trial)
+        if rc['lambda_min'] > threshold:
+            best = (rc, outs, ins, trial)
+            break
+        n_rejected += 1
+    return best, dict(stats, n_confirmed=n_confirmed, n_confirm_rejected=n_rejected)
 
 
 def swap_search(evaluator, start_active, fixed=(), improve_rel_tol=1e-4,
-                max_passes=50, verbose=True, two_swap=False):
+                max_passes=50, verbose=True, two_swap=False, confirm_restarts=0,
+                max_confirm=3):
     """
     Best-improvement 1-swap local search from `start_active` (see module
     docstring). `fixed` couplings (e.g. mandatory leaf couplings) are never
@@ -211,6 +280,13 @@ def swap_search(evaluator, start_active, fixed=(), improve_rel_tol=1e-4,
 
     two_swap: when no 1-swap improves, try every 2-swap before stopping
     (module docstring). An accepted 2-swap counts as a pass.
+
+    confirm_restarts: 0 = off. N > 0: the current design's value is its
+    best of 5 + N restarts (SetEvaluator.confirm), and a swap is accepted
+    only if its own best of 5 + N beats that by improve_rel_tol; up to
+    max_confirm improving swaps per neighborhood are confirmed (best
+    best-of-5 first). Pass records gain 'n_confirmed' and
+    'n_confirm_rejected'.
 
     Returns dict:
         'active', 'lambda_min', 'theta', 't'   -- final set and its evaluation
@@ -236,7 +312,14 @@ def swap_search(evaluator, start_active, fixed=(), improve_rel_tol=1e-4,
     fixed = set(int(i) for i in fixed)
     current = sorted(int(i) for i in start_active)
     evaluated, bounded = {tuple(current)}, {tuple(current)}
-    cur = evaluator.evaluate(current)
+    if confirm_restarts > 0:
+        def confirm(s):
+            evaluated.add(tuple(s))
+            return evaluator.confirm(s, confirm_restarts)
+        cur = confirm(current)
+    else:
+        confirm = None
+        cur = evaluator.evaluate(current)
     start_lam = cur['lambda_min']
     passes = []
     converged = False
@@ -248,14 +331,14 @@ def swap_search(evaluator, start_active, fixed=(), improve_rel_tol=1e-4,
         inactive = [c for c in range(m) if c not in current]
         one_moves = (((o,), (i,)) for o in removable for i in inactive)
         best, stats = _best_move(evaluator, current, one_moves, threshold,
-                                 bounded, evaluated)
+                                 bounded, evaluated, confirm, max_confirm)
         kind, stats2 = 'one_swap', None
         if best is None and two_swap:
             n_two_searches += 1
             two_moves = ((o, i) for o in combinations(removable, 2)
                          for i in combinations(inactive, 2))
             best, stats2 = _best_move(evaluator, current, two_moves, threshold,
-                                      bounded, evaluated)
+                                      bounded, evaluated, confirm, max_confirm)
             kind = 'two_swap'
 
         accepted = None
@@ -275,10 +358,16 @@ def swap_search(evaluator, start_active, fixed=(), improve_rel_tol=1e-4,
             msg = (f"  pass {len(passes)}: {stats['n_swaps']} swaps, "
                    f"{stats['n_infeasible']} infeasible, {stats['n_pruned_by_bound']} "
                    f"pruned by bound, {stats['n_evaluated']} evaluated")
+            if confirm is not None:
+                msg += (f", {stats['n_confirmed']} confirmed "
+                        f"({stats['n_confirm_rejected']} rejected)")
             if stats2 is not None:
                 msg += (f"; 2-swaps: {stats2['n_swaps']}, {stats2['n_infeasible']} "
                         f"infeasible, {stats2['n_pruned_by_bound']} pruned, "
                         f"{stats2['n_evaluated']} evaluated")
+                if confirm is not None:
+                    msg += (f", {stats2['n_confirmed']} confirmed "
+                            f"({stats2['n_confirm_rejected']} rejected)")
             msg += " -> "
             msg += (f"{'2-swap' if kind == 'two_swap' else 'swap'} {accepted['out']}->"
                     f"{accepted['into']}, lambda_min {accepted['lambda_before']:.6f} -> "
