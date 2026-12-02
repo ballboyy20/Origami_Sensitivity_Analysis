@@ -46,6 +46,16 @@ stopping; ~1.5 h of bound solves per neighbourhood plus evaluations, with
 no one-restart screen yet -- use for the swap part only).
 With --incumbent, allv/mixed still skip the swap search (as before).
 
+  certify  All-V bound-only certificate search (BranchAndBound.run
+           (certify=...), sec 7.20): no leaf is evaluated, so no design
+           is found; the result is a certified upper bound on every
+           all-V design's lambda_min, capped at --max-hours. Default:
+           threshold rises to the largest leaf bound (certify_start
+           --certify-start, default 0). --level L instead fixes the
+           threshold at L and lists every design whose bound exceeds it
+           (empty list = certified <= L). The gap is reported against
+           --ref-lambda (default 8.571e-4, the 2026-11-25 all-V best).
+
 Saves: results/flasher_bnb_<part>_{summary.txt,results.json} and a UTF-8
 progress log results/flasher_bnb_<part>.log.
 
@@ -165,6 +175,37 @@ def save(part, L, results):
     print(f"Saved: {base}_summary.txt / _results.json")
 
 
+def run_certify(args, L, log):
+    """Bound-only certificate search over all-V designs (no evaluations)."""
+    system = build_flasher_system()
+    ev = SetEvaluator(system, system.total_dofs - 6, START_THETAS_DEG, seed=SEED)
+    mode = 'max' if args.level is None else args.level
+    log(f"Certificate search: {'threshold rises from ' + format(args.certify_start, '.3e') if mode == 'max' else 'fixed level ' + format(mode, '.3e')}; "
+        f"reference design value {args.ref_lambda:.4e}")
+    bnb = BranchAndBound(ev, k=K_ALLV, seed=SEED, verbose=True, bound_margin=MARGIN)
+    r = bnb.run(certify=mode, certify_start=args.certify_start, max_nodes=10 ** 9,
+                max_sec=args.max_hours * 3600, log_every=25)
+    s, ub = r['stats'], r['certified_upper_bound']
+    log(f"   {'COMPLETE' if r['complete'] else 'INCOMPLETE (cap reached)'}: certified "
+        f"upper bound {ub:.6e}" + (f" ({ub / args.ref_lambda - 1:+.1%} vs. reference)"
+                                    if np.isfinite(ub) else "")
+        + f"; {r['elapsed_sec']:.0f}s, open {100 * r['open_fraction']:.4g}% of designs")
+    if not r['complete'] and r['leaves_above']:
+        log(f"   (so far: largest leaf bound {r['leaves_above'][0]['bound']:.6e}; no "
+            f"certificate until the search completes)")
+    log(f"   nodes {s['nodes']}; pruned bound/rank/cut {s['pruned_bound']}/{s['pruned_rank']}/"
+        f"{s['pruned_cut']}; leaves {s['leaves']} (pruned by bound {s['leaves_pruned_bound']}, "
+        f"infeasible {s['leaves_infeasible']}, above threshold {len(r['leaves_above'])}); "
+        f"SDP errors: nodes {s['sdp_errors']}, leaves {s['leaves_sdp_errors']}; node bounds "
+        f"at relaxed tolerance {s['sdp_relaxed']}")
+    log(f"   leaves above the threshold (top 20 of {len(r['leaves_above'])}):")
+    for e in r['leaves_above'][:20]:
+        log(f"      {e['bound']:.6e} {e['active']} ({describe_counts(e['active'])})")
+    tag = 'certify' if args.level is None else f"certify_level_{args.level:.3e}"
+    save(tag, L, dict(part='certify', level=args.level, certify_start=args.certify_start,
+                      ref_lambda=args.ref_lambda, bnb=r))
+
+
 def parse_incumbent(s):
     try:
         inc = sorted({int(x) for x in s.replace(' ', '').split(',') if x})
@@ -178,7 +219,7 @@ def parse_incumbent(s):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('part', choices=['allv', 'mixed', 'swap'])
+    ap.add_argument('part', choices=['allv', 'mixed', 'swap', 'certify'])
     ap.add_argument('--max-hours', type=float, default=13.0)
     ap.add_argument('--threads', type=int, default=7)
     ap.add_argument('--frac', type=float, default=0.8)
@@ -188,6 +229,9 @@ def main():
     ap.add_argument('--swap-tol', type=float, default=0.02)
     ap.add_argument('--confirm-restarts', type=int, default=10)
     ap.add_argument('--two-swap', action='store_true')
+    ap.add_argument('--level', type=float, default=None)
+    ap.add_argument('--certify-start', type=float, default=0.0)
+    ap.add_argument('--ref-lambda', type=float, default=8.571e-4)
     args = ap.parse_args()
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -197,9 +241,10 @@ def main():
 
     L = [f"Full flasher B&B, part '{args.part}': hub + 5 gores, 26 bodies, target rank 150, "
          f"24 orbit sites (cyclic, tied angles); MOSEK ({args.threads} threads), bound margin "
-         f"{MARGIN:.0e}, screen f = {args.frac}, screen recheck {args.screen_recheck}, "
-         f"cap {args.max_hours} h; swap tol {args.swap_tol:g}, confirm restarts "
-         f"{args.confirm_restarts}, two-swap {args.two_swap}",
+         + (f"{MARGIN:.0e}, cap {args.max_hours} h" if args.part == 'certify' else
+            f"{MARGIN:.0e}, screen f = {args.frac}, screen recheck {args.screen_recheck}, "
+            f"cap {args.max_hours} h; swap tol {args.swap_tol:g}, confirm restarts "
+            f"{args.confirm_restarts}, two-swap {args.two_swap}"),
          f"Creases per gore (3 sites each, site = 3 * crease + j): {', '.join(CREASE_NAMES)}",
          "=" * 78]
     print("\n".join(L), flush=True)
@@ -207,6 +252,10 @@ def main():
     def log(s):
         print(s, flush=True)
         L.append(s)
+
+    if args.part == 'certify':
+        run_certify(args, L, log)
+        return
 
     system, ev, inc, inc_lam, sw = allv_incumbent(args, log)
     results = dict(part=args.part, incumbent_given=args.incumbent is not None,

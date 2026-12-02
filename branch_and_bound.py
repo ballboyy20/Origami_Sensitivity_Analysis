@@ -402,9 +402,43 @@ class BranchAndBound:
 
     # ── search ──────────────────────────────────────────────────────────
     def run(self, incumbent_active=None, max_nodes=200000, max_sec=None,
-            log_every=None):
+            log_every=None, certify=None, certify_start=0.0):
         """max_sec: stop (incomplete, certified UB = inf) after this many
-        seconds. log_every: print progress every this many nodes."""
+        seconds. log_every: print progress every this many nodes.
+
+        certify: None (default) = the usual search for the best design.
+        Otherwise a BOUND-ONLY CERTIFICATE SEARCH (KINEMATIC_COUPLING_
+        SUMMARY.md sec 7.20) that never evaluates a leaf, so it finds no
+        design, only a certified upper bound on every design's lambda_min:
+
+          'max'   threshold U starts at certify_start and rises to each
+                  leaf bound that beats it. Nodes and leaves with bound
+                  <= U are pruned. Certificate: final U = max(certify_start,
+                  largest bound of a leaf not pruned by an ancestor). A
+                  node's bound can be below the leaf bounds under it
+                  (bounds depend on the reference angles), so this is <=
+                  the largest leaf bound, and never looser than what a
+                  complete design search would certify (that search
+                  prunes at the lower incumbent, so it evaluates every
+                  leaf this one keeps, and more), at ~1 bound solve per
+                  leaf. Any certify_start is valid; one above the true
+                  value just returns itself (with no leaves above it).
+          float   fixed level L: prune at <= L, list every leaf above it.
+                  Certificate: L if the list is empty, else the list's
+                  largest bound. The list is exactly the designs blocking
+                  "no design exceeds L".
+
+        Every leaf bound above the threshold when visited is returned in
+        'leaves_above' (set, bound), sorted by bound. Pruning uses no
+        prune_rel_tol here (the certificate is the threshold itself);
+        bound_margin and the relaxed-tolerance pad apply as usual.
+        incumbent_active is not allowed (nothing is evaluated);
+        'active' is None and 'lambda_min' 0.0."""
+        if certify is not None:
+            if incumbent_active is not None:
+                raise ValueError("certify mode evaluates nothing; don't pass incumbent_active")
+            if certify != 'max' and not isinstance(certify, (int, float)):
+                raise ValueError(f"certify must be None, 'max' or a level, got {certify!r}")
         t0 = time.perf_counter()
         st = dict(nodes=0, pruned_cardinality=0, pruned_cut=0, pruned_symmetry=0,
                   pruned_rank=0, pruned_bound=0, sdp_errors=0, sdp_relaxed=0, leaves_sdp_errors=0, leaves=0,
@@ -418,10 +452,15 @@ class BranchAndBound:
                 inc_set, inc_lam = sorted(incumbent_active), r['lambda_min']
         start_lam = inc_lam
         evaluated_leaves = []       # (set, bound, achieved, screened, error)
-        trace = []                  # incumbent history
+        trace = []                  # incumbent (certify 'max': threshold) history
         rechecks = []               # (set, first-restart value, full value)
+        cert_u = (float(certify_start) if certify == 'max' else
+                  float(certify) if certify is not None else None)
+        leaves_above = []           # certify mode: (set, bound) above the threshold
 
         def thresh():
+            if certify is not None:
+                return cert_u
             return inc_lam * (1 + self.prune_rel_tol)
 
         root_fi = sorted({j for i in self.fixed_active for j in self.siblings[i]})
@@ -437,9 +476,12 @@ class BranchAndBound:
             if log_every and st['nodes'] % log_every == 0:
                 n_scr = (f" ({st['leaves_screened']} screened)"
                          if self.screen_frac else "")
+                what = (f"incumbent {inc_lam:.6f}, leaves evaluated "
+                        f"{st['leaves_evaluated']}{n_scr}" if certify is None else
+                        f"threshold {cert_u:.6e}, leaves bounded "
+                        f"{st['leaves'] - st['leaves_infeasible']}, above {len(leaves_above)}")
                 print(f"    [{time.perf_counter() - t0:7.0f}s] nodes {st['nodes']}, "
-                      f"stack {len(stack)}, depth {len(fa) + len(fi)}, incumbent "
-                      f"{inc_lam:.6f}, leaves evaluated {st['leaves_evaluated']}{n_scr}, "
+                      f"stack {len(stack)}, depth {len(fa) + len(fi)}, {what}, "
                       f"pruned bound/sym/rank/cut {st['pruned_bound']}/"
                       f"{st['pruned_symmetry']}/{st['pruned_rank']}/{st['pruned_cut']}, "
                       f"open {100 * self._open_fraction(stack + [(fa, fi)], n_designs):.4g}% "
@@ -471,6 +513,17 @@ class BranchAndBound:
                 b = b * (1 + self.bound_margin)     # solver-accuracy margin (sec 7.18)
                 if b <= thresh():
                     st['leaves_pruned_bound'] += 1
+                    continue
+                if certify is not None:
+                    # bound-only: record the leaf; in 'max' mode it becomes
+                    # the new threshold. Never evaluated.
+                    leaves_above.append((leaf, b))
+                    if certify == 'max':
+                        cert_u = b
+                        trace.append(dict(node=st['nodes'], threshold=b, active=leaf,
+                                          elapsed_sec=time.perf_counter() - t0))
+                        if self.verbose:
+                            print(f"    new threshold {b:.6e} {leaf} (node {st['nodes']})")
                     continue
                 st['leaves_evaluated'] += 1
                 if self.screen_frac is not None and inc_lam > 0:
@@ -544,6 +597,21 @@ class BranchAndBound:
         # Screen recheck: full evaluation of the most promising screened
         # leaves. Can only raise the incumbent; the bound-based certificate
         # below is unaffected (screened leaves' bounds are already in it).
+        if certify is not None:
+            # certificate: every pruned node / leaf is <= the threshold at the
+            # time, which never exceeds cert_u ('max') or the level; every
+            # leaf above it is <= its own bound
+            ub = max([cert_u] + [b for _, b in leaves_above])
+            if not complete or st['leaves_sdp_errors']:
+                ub = float('inf')
+            leaves_above.sort(key=lambda e: -e[1])
+            return dict(certify=certify, certify_start=float(certify_start),
+                        active=None, lambda_min=0.0, certified_upper_bound=ub,
+                        complete=complete, stats=st, threshold_trace=trace,
+                        leaves_above=[dict(active=s, bound=b) for s, b in leaves_above],
+                        n_designs=n_designs, open_fraction=open_fraction,
+                        elapsed_sec=time.perf_counter() - t0)
+
         if self.screen_frac is not None and self.screen_recheck > 0:
             screened = sorted((e for e in evaluated_leaves if e[3]), key=lambda e: -e[2])
             for e in screened[:self.screen_recheck]:

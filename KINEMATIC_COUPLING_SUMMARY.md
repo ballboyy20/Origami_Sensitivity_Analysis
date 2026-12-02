@@ -82,7 +82,11 @@ validated soundly, and reported honestly.
   best-of-5 is ~8.15e-4, +3%) (§7.20). Because one evaluation is only
   good to ~±5% here, swap search now confirms a move with 10 extra
   restarts and needs a 2% gain; a swap-only run from that design is
-  ready for the lab machine (§7.20).
+  ready for the lab machine (§7.20). **A complete flasher B&B is out of
+  reach**: a 1,000-set bound sample puts the floor at ~389 days, and the
+  certificate it could give is ≥ 54.6% above the best design anyway.
+  The plan is now a heuristic design plus a separate bound-only
+  certificate search (§7.20).
 - **Soundness flag resolved: solver tolerance, not a modelling error**
   (§7.18). On the single gore, default Clarabel returns
   "optimal_inaccurate" on 212 of 216 sets and underestimates the bound by
@@ -397,7 +401,8 @@ the final set can't reach full rank.
 | `flasher_bound_sample.py` | Random-sample leaf bounds for the all-V flasher: floor on complete-B&B time vs. incumbent (§7.20) |
 | `polish_birdsfoot_champion.py`, `two_panel_six_sites.py`, `birdsfoot_six_sites.py` | 2026-10-13 experiments |
 | `two_panel_swap_validation.py`, `birdsfoot_swap_validation.py` | 2026-10-20 swap-search validations |
-| `branch_and_bound.py` | B&B prototype (`BranchAndBound`; progress log reports the share of designs still open), `verify_symmetry`, `reflect` |
+| `branch_and_bound.py` | B&B prototype (`BranchAndBound`; progress log reports the share of designs still open; `run(certify=...)` bound-only certificate search, §7.20), `verify_symmetry`, `reflect` |
+| `test_bnb_certify.py` | Certificate search vs. exhaustive bounds and achieved values (two-panel; `birdsfoot` option) |
 | `bnb_validation.py` | B&B validation against exhaustive ground truth |
 | `arc_refine.py`, `test_arc_refine.py` | Arc-restricted leaf bounds and refinement (`LeafRefiner`); soundness tests |
 | `moment_leaf_bound.py`, `moment_leaf_test.py` | Moment relaxations of a leaf: `MomentLeafRelaxation` (order 1/2), `LinearMultiplierRelaxation`; worst-leaf test |
@@ -1838,6 +1843,99 @@ Two tools to measure this instead of guessing:
   0.017142 and ends at 0% open. The share is by designs, not time:
   subtrees pruned near the top close large shares quickly.
 
+**Sampler result (lab machine, 2026-12-01, 1,000 sets, 33 min).** A
+complete all-V B&B is out of reach:
+
+- Only 66.8% of random 15-of-24 sets reach full rank (~873,000 of
+  1,307,504). Bound solves take 1.29 s per full-rank set and 3.3 s per
+  rank-deficient one.
+- At the incumbent 8.571e-4, **37.0% of full-rank sets can never be
+  pruned** (95% CI 33.4–40.7%): ~323,000 leaf evaluations, a floor of
+  **~389 days** (351–428) at 104 s per leaf, before counting node work.
+
+  | incumbent | unprunable share | floor (days) |
+  |---|---|---|
+  | 8.571e-4 (now) | 37.0% | 389 |
+  | 1.0e-3 | 16.6% | 175 |
+  | 1.2e-3 | 3.6% | 38 |
+  | 1.3e-3 | 0.6% | 6.3 |
+
+- Raising the incumbent doesn't rescue it: a floor under a week needs
+  ~1.29e-3 (+50%). 100× parallel hardware gives ~4 days of floor
+  (realistically 1–2 weeks); the Bloch reduction or code tuning (3–6×)
+  ~65–130 days.
+- **The certificate such a run could give is weak anyway.** The largest
+  sampled leaf bound is 1.325e-3, so a finished B&B certifies at best
+  λ_min ≤ 1.325e-3 (or more: only 668 of ~873,000 full-rank sets were
+  sampled), a gap of ≥ 54.6% over 8.571e-4. Leaf bounds are loose here:
+  in the B&B runs the top-bound leaves reach 0.01–6.5e-4, and fully
+  evaluated leaves have bound / achieved 1.39 (all-V) and 1.69 (mixed)
+  at the median.
+- The highest sampled bounds include orbits 2 and 18, which were
+  "always out" in every leaf of the 19.6 h run: its depth-first search
+  never reached that region. Only 1 of 668 sampled sets matches all 9
+  frozen decisions. 11 full-rank sets have bounds < 1e-4 (4 ≈ 0).
+
+**Decision (2026-12-01): separate the certificate from the search.** In
+the current B&B, evaluating a leaf never changes the certificate: every
+leaf whose bound beats the incumbent stays in `max(incumbent, evaluated
+leaves' bounds)`, however it evaluates. So the ~100 s evaluations only
+choose the reported design. The flasher will be reported as a heuristic
+design (swap search, time-capped screened B&B) plus a separate
+**bound-only certificate search**: a B&B that maximizes the leaf bound
+itself (threshold = highest leaf bound so far, or a fixed level whose
+blocking leaves it lists) and never evaluates a leaf. Leaves cost a
+~1.3 s bound solve; worst case with no node pruning ~873,000 × 1.29 s ≈
+13 days, much less if node bounds prune at ~1.3e-3 (unknown; the "open
+%" log line shows it early). Its certificate is at least as tight as a
+complete B&B's. Tightening the bounds of the few leaves it names is the only
+route to a smaller gap.
+
+**Built (2026-12-01): `BranchAndBound.run(certify=...)`.**
+- `certify='max'`: threshold U starts at `certify_start` (default 0)
+  and rises to each leaf bound that beats it. Nodes and leaves at or
+  below U are pruned, and no leaf is evaluated.
+- `certify=L`: fixed level; every leaf above L is listed.
+- Returns `certified_upper_bound`, `leaves_above` (sorted) and
+  `threshold_trace`.
+- No `prune_rel_tol` (the threshold is the certificate); margin and the
+  relaxed-tolerance pad apply as usual.
+- A node's bound can be below the leaf bounds under it (bounds depend
+  on the reference angles), so the certificate can be tighter than the
+  largest leaf bound, never looser.
+- `flasher_bnb.py certify [--level L] [--certify-start U0]
+  [--ref-lambda λ] [--max-hours H]` runs it on the all-V flasher. It
+  reports the gap against λ (default 8.571e-4) and the top 20 leaves
+  above the threshold, and saves
+  `results/flasher_bnb_certify[_level_L]_{summary.txt,results.json}`.
+  Checked end to end on the laptop with a mocked solver.
+
+**Test** (`test_bnb_certify.py`, exhaustive bounds and achieved values
+for every design): two-panel mixed 3 sites (10 designs) and 6 sites
+(336) pass. Checks:
+- the certificate is never above the largest leaf bound and never
+  below any design's achieved λ_min;
+- every design achieving more than a fixed level is listed, and every
+  listed leaf's bound exceeds it;
+- a start above the maximum returns itself.
+
+On 6 sites, `max` certifies 0.017147 (+0.03% over the optimum) in 15 s,
+bounding 29 of 126 full-rank leaves.
+
+Birds-foot all-V, 9 of 12 (`python -u test_bnb_certify.py birdsfoot`,
+2026-12-01; 220 designs, 206 full rank, 77 min for the exhaustive data):
+all checks pass.
+- `max` certifies 0.010893 in 8 s (141 nodes, 42 of 206 leaves
+  bounded). That equals the largest leaf bound and is +17.59% over the
+  optimum 0.009263, the same gap as the old B&B (§7.10). So the
+  birds-foot gap is the looseness of one leaf's bound, not the search.
+- At L = 0.009254 (0.999 × optimum), 17 leaves are listed, but only 2
+  designs actually achieve more than L. The other 15 have loose bounds.
+  Closing the gap means tightening the bounds of those 15 leaves, not
+  searching more.
+- At L = 0.006656 (between the median and the optimum): 62 listed, 34
+  achieve more than L; 339 nodes, 12 s.
+
 Results: `results/flasher_bnb_{allv,mixed}_{results.json,summary.txt}`
 and `.log`.
 
@@ -2071,7 +2169,11 @@ for the week of 11/30.*
   the all-V best (8.571e-4 best of 20) with `flasher_bnb.py swap`
   (confirmation restarts, 2% tol; built 2026-11-25, §7.20), and a mixed run seeded with that design lifted, so mixed has to
   beat the best known all-V design rather than the old one. Report the
-  best design found, uncertified, with an unscreened re-evaluation.
+  best design found with an unscreened re-evaluation. **2026-12-01**: a
+  complete B&B is out of reach (sampled floor ~389 days, §7.20); the
+  certificate comes instead from a bound-only certificate search
+  (built and tested on two-panel and birds-foot 2026-12-01), then
+  targeted tightening of the leaves it names.
 - **Housekeeping**: independent child RNG per restart (§6.3; deferred
   from Day 3 of §8.7); the polish's trust-region-floor stopping on
   birds-foot (§7.5).
