@@ -55,6 +55,12 @@ With --incumbent, allv/mixed still skip the swap search (as before).
            threshold at L and lists every design whose bound exceeds it
            (empty list = certified <= L). The gap is reported against
            --ref-lambda (default 8.571e-4, the 2026-11-25 all-V best).
+           The bound is valid even if the cap stops the search (open
+           nodes carry their ancestors' bounds). State is checkpointed
+           every --checkpoint-min minutes (default 10) to
+           results/flasher_bnb_<tag>_checkpoint.json; rerun the same
+           command with --resume to continue after a cap or a crash (the
+           log is appended). A fresh run refuses to overwrite a checkpoint.
 
 Saves: results/flasher_bnb_<part>_{summary.txt,results.json} and a UTF-8
 progress log results/flasher_bnb_<part>.log.
@@ -175,35 +181,56 @@ def save(part, L, results):
     print(f"Saved: {base}_summary.txt / _results.json")
 
 
+def certify_tag(args):
+    return 'certify' if args.level is None else f"certify_level_{args.level:.3e}"
+
+
 def run_certify(args, L, log):
-    """Bound-only certificate search over all-V designs (no evaluations)."""
+    """Bound-only certificate search over all-V designs (no evaluations).
+    Checkpoints every --checkpoint-min minutes to
+    results/flasher_bnb_<tag>_checkpoint.json; --resume continues from it."""
     system = build_flasher_system()
     ev = SetEvaluator(system, system.total_dofs - 6, START_THETAS_DEG, seed=SEED)
     mode = 'max' if args.level is None else args.level
+    ck_path = os.path.join(RESULTS_DIR, f'flasher_bnb_{certify_tag(args)}_checkpoint.json')
+    if args.resume and not os.path.exists(ck_path):
+        sys.exit(f"--resume: no checkpoint at {ck_path}")
+    if not args.resume and os.path.exists(ck_path):
+        sys.exit(f"A checkpoint already exists at {ck_path}: pass --resume to continue "
+                 f"it, or move it away to start over.")
     log(f"Certificate search: {'threshold rises from ' + format(args.certify_start, '.3e') if mode == 'max' else 'fixed level ' + format(mode, '.3e')}; "
-        f"reference design value {args.ref_lambda:.4e}")
+        f"reference design value {args.ref_lambda:.4e}; checkpoint {ck_path} every "
+        f"{args.checkpoint_min:g} min" + (" (RESUMING)" if args.resume else ""))
     bnb = BranchAndBound(ev, k=K_ALLV, seed=SEED, verbose=True, bound_margin=MARGIN)
     r = bnb.run(certify=mode, certify_start=args.certify_start, max_nodes=10 ** 9,
-                max_sec=args.max_hours * 3600, log_every=25)
+                max_sec=args.max_hours * 3600, log_every=25, checkpoint_path=ck_path,
+                checkpoint_every_sec=60 * args.checkpoint_min, resume=args.resume)
     s, ub = r['stats'], r['certified_upper_bound']
-    log(f"   {'COMPLETE' if r['complete'] else 'INCOMPLETE (cap reached)'}: certified "
-        f"upper bound {ub:.6e}" + (f" ({ub / args.ref_lambda - 1:+.1%} vs. reference)"
-                                    if np.isfinite(ub) else "")
-        + f"; {r['elapsed_sec']:.0f}s, open {100 * r['open_fraction']:.4g}% of designs")
-    if not r['complete'] and r['leaves_above']:
-        log(f"   (so far: largest leaf bound {r['leaves_above'][0]['bound']:.6e}; no "
-            f"certificate until the search completes)")
+    vs_ref = (lambda v: f" ({v / args.ref_lambda - 1:+.1%} vs. reference)"
+              if np.isfinite(v) else "")
+    log(f"   {'COMPLETE' if r['complete'] else 'INCOMPLETE (cap reached; resume with --resume)'}"
+        f": certified upper bound {ub:.6e}{vs_ref(ub)}; {r['elapsed_sec']:.0f}s this session, "
+        f"{r['elapsed_total_sec']:.0f}s total, open {100 * r['open_fraction']:.4g}% of designs")
+    if not r['complete']:
+        log(f"   (anytime bound: open nodes carry up to {r['open_bound']:.6e}{vs_ref(r['open_bound'])}"
+            + (f"; largest leaf bound so far {r['leaves_above'][0]['bound']:.6e}"
+               if r['leaves_above'] else "") + ")")
     log(f"   nodes {s['nodes']}; pruned bound/rank/cut {s['pruned_bound']}/{s['pruned_rank']}/"
         f"{s['pruned_cut']}; leaves {s['leaves']} (pruned by bound {s['leaves_pruned_bound']}, "
         f"infeasible {s['leaves_infeasible']}, above threshold {len(r['leaves_above'])}); "
-        f"SDP errors: nodes {s['sdp_errors']}, leaves {s['leaves_sdp_errors']}; node bounds "
-        f"at relaxed tolerance {s['sdp_relaxed']}")
+        f"SDP errors: nodes {s['sdp_errors']}, leaves {s['leaves_sdp_errors']}; bounds at "
+        f"relaxed tolerance (padded 1%): nodes {s['sdp_relaxed']}, leaves {s['leaves_relaxed']}")
+    if r['leaf_sdp_errors']:
+        log(f"   leaves whose bound SDP failed (covered by their carried bound; re-solve to "
+            f"tighten):")
+        for e in r['leaf_sdp_errors']:
+            log(f"      fallback {e['fallback_bound']:.6e} {e['active']}: {e['reason']}")
     log(f"   leaves above the threshold (top 20 of {len(r['leaves_above'])}):")
     for e in r['leaves_above'][:20]:
         log(f"      {e['bound']:.6e} {e['active']} ({describe_counts(e['active'])})")
-    tag = 'certify' if args.level is None else f"certify_level_{args.level:.3e}"
-    save(tag, L, dict(part='certify', level=args.level, certify_start=args.certify_start,
-                      ref_lambda=args.ref_lambda, bnb=r))
+    save(certify_tag(args), L, dict(part='certify', level=args.level,
+                                    certify_start=args.certify_start,
+                                    ref_lambda=args.ref_lambda, bnb=r))
 
 
 def parse_incumbent(s):
@@ -232,10 +259,16 @@ def main():
     ap.add_argument('--level', type=float, default=None)
     ap.add_argument('--certify-start', type=float, default=0.0)
     ap.add_argument('--ref-lambda', type=float, default=8.571e-4)
+    ap.add_argument('--resume', action='store_true')
+    ap.add_argument('--checkpoint-min', type=float, default=10.0)
     args = ap.parse_args()
+    if args.resume and args.part != 'certify':
+        ap.error("--resume is only supported for part 'certify'")
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    sys.stdout = Tee(os.path.join(RESULTS_DIR, f'flasher_bnb_{args.part}.log'))
+    log_name = certify_tag(args) if args.part == 'certify' else args.part
+    sys.stdout = Tee(os.path.join(RESULTS_DIR, f'flasher_bnb_{log_name}.log'),
+                     mode='a' if args.resume else 'w')
     check_mosek(args.threads)
     set_default_solver(cp.MOSEK, mosek_params={'MSK_IPAR_NUM_THREADS': args.threads})
 

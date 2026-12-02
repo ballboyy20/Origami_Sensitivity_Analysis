@@ -70,8 +70,8 @@ STAT_KEYS = ['nodes', 'pruned_cardinality', 'pruned_cut', 'pruned_symmetry',
 
 class Tee:
     """Mirror stdout to a UTF-8 log file (PowerShell redirection writes UTF-16)."""
-    def __init__(self, path):
-        self.f = open(path, 'w', encoding='utf-8')
+    def __init__(self, path, mode='w'):
+        self.f = open(path, mode, encoding='utf-8')
         self.out = sys.stdout
 
     def write(self, s):

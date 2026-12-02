@@ -1936,6 +1936,65 @@ all checks pass.
 - At L = 0.006656 (between the median and the optimum): 62 listed, 34
   achieve more than L; 339 nodes, 12 s.
 
+**Readiness fixes before the flasher certify run (2026-12-02).** A
+review of the certify path found three gaps; all fixed and tested:
+
+1. **Leaf bounds solved at relaxed tolerances were not padded.** Node
+   bounds from the MOSEK relaxed-tolerance retry (`optimal_inaccurate`)
+   get +1%. Leaf bounds came through `SetEvaluator.bound`, which dropped
+   the solver status, so they got only the 3e-4 margin. In certify mode
+   the leaf bounds *are* the certificate (and ~15% of all-V node bounds
+   needed the retry, §7.20). Now `SetEvaluator.bound_info` keeps the
+   status and `branch_and_bound.padded_leaf_bound` pads leaves exactly
+   like nodes (`INACCURATE_PAD` = 0.01; count in stats `leaves_relaxed`).
+   This applies to the default B&B too. Under Clarabel, where
+   `optimal_inaccurate` is common (§7.18), leaf bounds there are now up
+   to 1% looser than in earlier runs.
+2. **A capped run gave no certificate, and nothing was saved until the
+   end.** Each stack entry now carries the tightest bound known for it
+   (min of its ancestors' node bounds; a node's relaxation contains every
+   design below it). So a stopped run still certifies
+   max(threshold, kept leaf bounds, bounds carried by open nodes):
+   `anytime_upper_bound` / `open_bound` (in certify mode this *is*
+   `certified_upper_bound`; the default search keeps inf there when
+   incomplete, as before). In certify mode a popped node whose carried
+   bound is already at or below the (risen) threshold is pruned without
+   an SDP. **Checkpoint / resume** (certify mode): state is written
+   atomically every `checkpoint_every_sec`, and `resume=True` continues
+   it exactly. `flasher_bnb.py certify` always checkpoints to
+   `results/flasher_bnb_<tag>_checkpoint.json` (every `--checkpoint-min`,
+   default 10). `--resume` continues and appends to the log. A fresh run
+   refuses to overwrite an existing checkpoint.
+3. **Leaves whose bound SDP failed were only counted**, and one made the
+   certificate inf. They are now listed in `leaf_sdp_errors` (set, reason,
+   fallback bound = the bound carried from ancestors), so they can be
+   re-solved. In certify mode the fallback enters the certificate
+   instead of inf.
+
+Tests (`test_bnb_certify.py`, new checks H–L, two-panel 3 and 6 sites,
+all pass; A–G unchanged and pass):
+- H: every leaf marked inaccurate → each listed bound is margined × 1.01.
+- I: a SDP failure injected at the first threshold-setting leaf → listed
+  with a finite fallback; the certificate stays finite and valid.
+- J: stopped after 1, 2, 5, … nodes → the anytime bound is finite and ≥
+  every design's achieved value. On 6 sites it runs 0.0292 → 0.0201 at
+  836 of 837 nodes, vs. 0.017147 when complete, so a capped bound can be
+  much looser than a finished one.
+- K: stop at ⅓ of the nodes, then resume → identical UB, list and stats
+  (`max` and fixed level); resuming a finished checkpoint returns at
+  once.
+- L: a checkpoint from a different search (other margin) is refused.
+
+`flasher_bnb.py certify` plumbing (fresh, refusal, resume, log append,
+missing level checkpoint) checked with mocked MOSEK and B&B.
+
+**Planned run** (lab machine): `python -u flasher_bnb.py certify
+--certify-start 1.3e-3 --max-hours 72`, then `--resume` with the same
+arguments if the cap or a crash stops it. A start near the sample's
+largest leaf bound (1.325e-3, §7.20) lets node bounds prune from the
+first node. Any start is valid; the outcome is either "≤ 1.3e-3" or the
+list of designs above it. Watch "open %" in the first hour.
+
 Results: `results/flasher_bnb_{allv,mixed}_{results.json,summary.txt}`
 and `.log`.
 

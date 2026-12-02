@@ -74,7 +74,7 @@ incumbent. A leaf that passes the screen gets exactly its unscreened
 result (see SetEvaluator.evaluate).
 """
 
-import sys, os, time
+import sys, os, time, json
 from itertools import combinations
 
 import numpy as np
@@ -83,6 +83,32 @@ sys.path.insert(0, os.path.dirname(__file__))
 from sdp_topology_bound import sdp_topology_bound
 
 ROWS_PER_COUPLING = 2      # V-groove-only mode
+INACCURATE_PAD = 0.01      # extra relative pad on an 'optimal_inaccurate' SDP bound
+CHECKPOINT_VERSION = 1
+
+
+def padded_leaf_bound(evaluator, leaf, bound_margin):
+    """(status, bound, reference, solver_status) for a complete design, with
+    the same padding B&B applies to node bounds: bound * (1 + bound_margin),
+    then * (1 + INACCURATE_PAD) if the SDP was solved only at relaxed
+    tolerances ('optimal_inaccurate', sec 7.19-7.20). bound is None unless
+    status is 'bounded'."""
+    status, b, ref = evaluator.bound(leaf)
+    info = evaluator.bound_info(leaf) if hasattr(evaluator, 'bound_info') else {}
+    solver_status = info.get('solver_status')
+    if status == 'bounded':
+        b = b * (1 + bound_margin)
+        if solver_status == 'optimal_inaccurate':
+            b *= 1 + INACCURATE_PAD
+    return status, b, ref, solver_status
+
+
+def _json_float(x):
+    return None if x is None or not np.isfinite(x) else float(x)
+
+
+def _float_json(x):
+    return float('inf') if x is None else float(x)
 
 
 def _rank_full(system, active, target_rank, theta, length_scale):
@@ -322,12 +348,26 @@ class BranchAndBound:
         return ways[need]
 
     def _open_fraction(self, nodes, n_total):
-        """Share of the design space still under the given (fa, fi) nodes."""
+        """Share of the design space still under the given stack entries
+        (fa, fi[, carried bound])."""
         n = 0
-        for fa, fi in nodes:
+        for node in nodes:
+            fa, fi = node[0], node[1]
             und = [i for i in range(self.m) if i not in fa and i not in fi]
             n += self._n_completions(fa, und)
         return n / n_total if n_total else 0.0
+
+    def _fingerprint(self, certify, certify_start):
+        """What a checkpoint must match to be resumed by this search."""
+        return dict(m=int(self.m), k=self.k, budget=int(self.budget),
+                    target_rank=int(self.target_rank), rows=[int(r) for r in self.rows],
+                    site_of=[int(s) for s in self.site_of], seed=self.seed,
+                    bound_margin=self.bound_margin, inaccurate_pad=INACCURATE_PAD,
+                    n_rank_draws=self.n_rank_draws, branch_rule=self.branch_rule,
+                    fixed_active=list(self.fixed_active),
+                    symmetries=[[int(v) for v in p] for p in self.symmetries],
+                    certify=certify if certify is None or certify == 'max' else float(certify),
+                    certify_start=float(certify_start))
 
     def _cut_ok(self, fa, und):
         # All rules assume exact constraint (rows == target_rank); skip
@@ -402,9 +442,31 @@ class BranchAndBound:
 
     # ── search ──────────────────────────────────────────────────────────
     def run(self, incumbent_active=None, max_nodes=200000, max_sec=None,
-            log_every=None, certify=None, certify_start=0.0):
-        """max_sec: stop (incomplete, certified UB = inf) after this many
-        seconds. log_every: print progress every this many nodes.
+            log_every=None, certify=None, certify_start=0.0,
+            checkpoint_path=None, checkpoint_every_sec=600.0, resume=False):
+        """max_sec: stop after this many seconds (of this call, not counting
+        a resumed run's earlier sessions). log_every: print progress every
+        this many nodes.
+
+        ANYTIME BOUND. Every node on the stack carries the bound of the
+        node it came from (min over its ancestors' bounds: a node's
+        relaxation contains every design below it). So when the search
+        stops early, max(threshold, bounds of leaves kept, bounds carried
+        by the open nodes) is still a valid upper bound on every design.
+        Returned as 'anytime_upper_bound' (and 'open_bound', the open
+        nodes' part). It is inf if an open node has no finite ancestor
+        bound (the root, or below SDP failures only).
+
+        LEAF SDP FAILURES. A leaf whose bound SDP fails (reference found,
+        solve failed) is listed in 'leaf_sdp_errors' (set, reason, fallback
+        bound). Its fallback is the bound it carried from its ancestors,
+        which enters the anytime bound; inf if there is none. In the
+        default search the 'certified_upper_bound' stays inf in that case,
+        as before; the list says which designs to re-solve.
+
+        Leaf bounds are padded exactly like node bounds (padded_leaf_bound):
+        bound_margin, plus INACCURATE_PAD for 'optimal_inaccurate' solves
+        (counted in stats 'leaves_relaxed').
 
         certify: None (default) = the usual search for the best design.
         Otherwise a BOUND-ONLY CERTIFICATE SEARCH (KINEMATIC_COUPLING_
@@ -433,18 +495,33 @@ class BranchAndBound:
         prune_rel_tol here (the certificate is the threshold itself);
         bound_margin and the relaxed-tolerance pad apply as usual.
         incumbent_active is not allowed (nothing is evaluated);
-        'active' is None and 'lambda_min' 0.0."""
+        'active' is None and 'lambda_min' 0.0. In certify mode the
+        'certified_upper_bound' IS the anytime bound (valid whether or not
+        the search completed; check 'complete').
+
+        CHECKPOINT / RESUME (certify mode only): with checkpoint_path, the
+        search state (stack with carried bounds, threshold, leaves above,
+        leaf SDP failures, trace, stats) is written atomically every
+        checkpoint_every_sec and when the run stops. resume=True continues
+        from that file (which must exist and match this search: same
+        system size, budget, rows, seed, margin, certify mode and start),
+        reproducing the uninterrupted run exactly. max_nodes counts nodes
+        over all sessions."""
         if certify is not None:
             if incumbent_active is not None:
                 raise ValueError("certify mode evaluates nothing; don't pass incumbent_active")
             if certify != 'max' and not isinstance(certify, (int, float)):
                 raise ValueError(f"certify must be None, 'max' or a level, got {certify!r}")
+        elif checkpoint_path is not None or resume:
+            raise ValueError("checkpoint/resume is only supported in certify mode")
+        if resume and checkpoint_path is None:
+            raise ValueError("resume=True needs checkpoint_path")
         t0 = time.perf_counter()
         st = dict(nodes=0, pruned_cardinality=0, pruned_cut=0, pruned_symmetry=0,
                   pruned_rank=0, pruned_bound=0, sdp_errors=0, sdp_relaxed=0, leaves_sdp_errors=0, leaves=0,
                   leaves_pruned_bound=0, leaves_infeasible=0, leaves_evaluated=0,
                   incumbent_updates=0, leaves_screened=0, screen_rechecked=0,
-                  screen_recheck_updates=0, leaves_eval_errors=0)
+                  screen_recheck_updates=0, leaves_eval_errors=0, leaves_relaxed=0)
         inc_set, inc_lam = None, 0.0
         if incumbent_active is not None:
             r = self.ev.evaluate(incumbent_active)
@@ -457,6 +534,7 @@ class BranchAndBound:
         cert_u = (float(certify_start) if certify == 'max' else
                   float(certify) if certify is not None else None)
         leaves_above = []           # certify mode: (set, bound) above the threshold
+        leaf_errors = []            # (set, reason, fallback bound carried from ancestors)
 
         def thresh():
             if certify is not None:
@@ -464,14 +542,52 @@ class BranchAndBound:
             return inc_lam * (1 + self.prune_rel_tol)
 
         root_fi = sorted({j for i in self.fixed_active for j in self.siblings[i]})
-        stack = [(tuple(self.fixed_active), tuple(root_fi))]   # (forced_active, forced_inactive)
+        # (forced_active, forced_inactive, bound carried from ancestors)
+        stack = [(tuple(self.fixed_active), tuple(root_fi), float('inf'))]
         n_designs = self._n_completions(              # root count (progress reporting)
             stack[0][0], [i for i in range(self.m)
                           if i not in stack[0][0] and i not in stack[0][1]])
+        elapsed_before = 0.0        # earlier sessions of a resumed run
+        fingerprint = self._fingerprint(certify, certify_start)
+        if resume:
+            with open(checkpoint_path, encoding='utf-8') as f:
+                ck = json.load(f)
+            if ck.get('version') != CHECKPOINT_VERSION or ck.get('fingerprint') != fingerprint:
+                raise ValueError(f"checkpoint {checkpoint_path} is for a different search: "
+                                 f"{ck.get('fingerprint')} vs. {fingerprint}")
+            stack = [(tuple(a), tuple(b), _float_json(pb)) for a, b, pb in ck['stack']]
+            cert_u = _float_json(ck['cert_u'])
+            leaves_above = [(list(s), float(b)) for s, b in ck['leaves_above']]
+            leaf_errors = [(list(s), r, _float_json(pb)) for s, r, pb in ck['leaf_errors']]
+            trace = ck['trace']
+            st.update(ck['stats'])
+            elapsed_before = float(ck['elapsed_sec'])
+            if self.verbose:
+                print(f"    resumed from {checkpoint_path}: {st['nodes']} nodes done, stack "
+                      f"{len(stack)}, threshold {cert_u:.6e}, {elapsed_before:.0f}s earlier",
+                      flush=True)
+
+        def save_checkpoint():
+            ck = dict(version=CHECKPOINT_VERSION, fingerprint=fingerprint,
+                      stack=[[list(a), list(b), _json_float(pb)] for a, b, pb in stack],
+                      cert_u=_json_float(cert_u),
+                      leaves_above=[[list(s), float(b)] for s, b in leaves_above],
+                      leaf_errors=[[list(s), r, _json_float(pb)] for s, r, pb in leaf_errors],
+                      trace=trace, stats=st,
+                      elapsed_sec=elapsed_before + time.perf_counter() - t0)
+            tmp = checkpoint_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(ck, f)
+            os.replace(tmp, checkpoint_path)       # atomic: never a half-written file
+
+        last_ck = time.perf_counter()
         while stack and st['nodes'] < max_nodes:
             if max_sec is not None and time.perf_counter() - t0 > max_sec:
                 break
-            fa, fi = stack.pop()
+            if checkpoint_path and time.perf_counter() - last_ck > checkpoint_every_sec:
+                save_checkpoint()
+                last_ck = time.perf_counter()
+            fa, fi, pb = stack.pop()
             st['nodes'] += 1
             if log_every and st['nodes'] % log_every == 0:
                 n_scr = (f" ({st['leaves_screened']} screened)"
@@ -484,9 +600,14 @@ class BranchAndBound:
                       f"stack {len(stack)}, depth {len(fa) + len(fi)}, {what}, "
                       f"pruned bound/sym/rank/cut {st['pruned_bound']}/"
                       f"{st['pruned_symmetry']}/{st['pruned_rank']}/{st['pruned_cut']}, "
-                      f"open {100 * self._open_fraction(stack + [(fa, fi)], n_designs):.4g}% "
+                      f"open {100 * self._open_fraction(stack + [(fa, fi, pb)], n_designs):.4g}% "
                       f"of designs",
                       flush=True)
+            if certify is not None and pb <= thresh():
+                # the carried bound already rules it out (the threshold has
+                # risen since it was pushed): no SDP needed
+                st['pruned_bound'] += 1
+                continue
             und = [i for i in range(self.m) if i not in fa and i not in fi]
 
             # cardinality, and normalize forced completions to leaves
@@ -501,16 +622,24 @@ class BranchAndBound:
                     st['pruned_symmetry'] += 1
                     continue
                 st['leaves'] += 1
-                status, b, lref = self.ev.bound(leaf)
+                # margin (sec 7.18) and, for a relaxed-tolerance solve, the
+                # same 1% pad node bounds get
+                status, b, lref, sstat = padded_leaf_bound(self.ev, leaf, self.bound_margin)
                 if status == 'unresolved' and lref is not None:
                     # a reference WAS found, so the SDP itself failed: this
-                    # leaf can't be bounded or ruled out -> no certificate
+                    # leaf can't be bounded or ruled out. Record it; the bound
+                    # it carries from its ancestors still covers it.
                     st['leaves_sdp_errors'] += 1
+                    leaf_errors.append((leaf, self.ev.bound_info(leaf).get('reason')
+                                        if hasattr(self.ev, 'bound_info') else None, pb))
+                    if self.verbose:
+                        print(f"    leaf SDP failed {leaf} (node {st['nodes']}); fallback "
+                              f"bound {pb:.6e}", flush=True)
                     continue
                 if status != 'bounded':
                     st['leaves_infeasible'] += 1
                     continue
-                b = b * (1 + self.bound_margin)     # solver-accuracy margin (sec 7.18)
+                st['leaves_relaxed'] += (sstat == 'optimal_inaccurate')
                 if b <= thresh():
                     st['leaves_pruned_bound'] += 1
                     continue
@@ -521,7 +650,7 @@ class BranchAndBound:
                     if certify == 'max':
                         cert_u = b
                         trace.append(dict(node=st['nodes'], threshold=b, active=leaf,
-                                          elapsed_sec=time.perf_counter() - t0))
+                                          elapsed_sec=elapsed_before + time.perf_counter() - t0))
                         if self.verbose:
                             print(f"    new threshold {b:.6e} {leaf} (node {st['nodes']})")
                     continue
@@ -570,7 +699,7 @@ class BranchAndBound:
                     # solved only at relaxed tolerances (sdp_theta_optimizer
                     # ._solve retry): ~0.3% scatter seen, so pad by 1%
                     st['sdp_relaxed'] += 1
-                    b *= 1.01
+                    b *= 1 + INACCURATE_PAD
             except (RuntimeError, ValueError):
                 st['sdp_errors'] += 1          # can't bound: branch, never prune
                 b, z = float('inf'), np.full(len(und), 0.5)
@@ -585,14 +714,24 @@ class BranchAndBound:
                     frac = np.where([u in pending for u in und], frac, np.inf)
             j = int(np.argmin(frac))
             v = und[j]
+            # children carry the tightest bound known for them: this node's
+            # (inf after an SDP failure) or one inherited from an ancestor
+            cb = min(b, pb)
             on = (tuple(sorted(fa + (v,))),
-                  tuple(sorted(set(fi) | {j for j in self.siblings[v] if j in und})))
-            off = (fa, tuple(sorted(fi + (v,))))
+                  tuple(sorted(set(fi) | {j for j in self.siblings[v] if j in und})), cb)
+            off = (fa, tuple(sorted(fi + (v,))), cb)
             # depth-first: push the preferred child last so it pops first
             stack.extend([off, on] if z[j] >= 0.5 else [on, off])
 
         complete = not stack
         open_fraction = self._open_fraction(stack, n_designs)
+        # every design not yet decided lies under an open node, and is <= the
+        # bound that node carries
+        open_bound = max([pb for _, _, pb in stack], default=0.0)
+        errors_out = [dict(active=s, reason=r, fallback_bound=pb) for s, r, pb in leaf_errors]
+
+        def anytime(base):
+            return max([base, open_bound] + [pb for _, _, pb in leaf_errors])
 
         # Screen recheck: full evaluation of the most promising screened
         # leaves. Can only raise the incumbent; the bound-based certificate
@@ -600,17 +739,21 @@ class BranchAndBound:
         if certify is not None:
             # certificate: every pruned node / leaf is <= the threshold at the
             # time, which never exceeds cert_u ('max') or the level; every
-            # leaf above it is <= its own bound
-            ub = max([cert_u] + [b for _, b in leaves_above])
-            if not complete or st['leaves_sdp_errors']:
-                ub = float('inf')
+            # leaf above it is <= its own bound; every failed leaf is <= the
+            # bound it carried; every undecided design is <= its open node's
+            ub = anytime(max([cert_u] + [b for _, b in leaves_above]))
+            if checkpoint_path:
+                save_checkpoint()
             leaves_above.sort(key=lambda e: -e[1])
             return dict(certify=certify, certify_start=float(certify_start),
                         active=None, lambda_min=0.0, certified_upper_bound=ub,
+                        anytime_upper_bound=ub, open_bound=open_bound,
                         complete=complete, stats=st, threshold_trace=trace,
                         leaves_above=[dict(active=s, bound=b) for s, b in leaves_above],
+                        leaf_sdp_errors=errors_out,
                         n_designs=n_designs, open_fraction=open_fraction,
-                        elapsed_sec=time.perf_counter() - t0)
+                        elapsed_sec=time.perf_counter() - t0,
+                        elapsed_total_sec=elapsed_before + time.perf_counter() - t0)
 
         if self.screen_frac is not None and self.screen_recheck > 0:
             screened = sorted((e for e in evaluated_leaves if e[3]), key=lambda e: -e[2])
@@ -638,10 +781,13 @@ class BranchAndBound:
                         print(f"    new incumbent {inc_lam:.6f} {e[0]} (screen recheck)")
 
         ub = max([thresh()] + [e[1] for e in evaluated_leaves])
+        any_ub = anytime(ub)
         if not complete or st['leaves_sdp_errors']:
             ub = float('inf')      # unfinished, or a leaf whose bound SDP failed
         return dict(active=inc_set, lambda_min=inc_lam, start_lambda_min=start_lam,
                     certified_upper_bound=ub, certified_gap=ub - inc_lam,
+                    anytime_upper_bound=any_ub, open_bound=open_bound,
+                    leaf_sdp_errors=errors_out,
                     complete=complete, stats=st, incumbent_trace=trace,
                     evaluated_leaves=[dict(active=s, bound=b, lambda_min=l, screened=sc,
                                            **({'error': er} if er else {}))

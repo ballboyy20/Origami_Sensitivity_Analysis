@@ -99,6 +99,7 @@ class SetEvaluator:
                 length_scale)
         self.registry = registry
         self._bound_cache = {}
+        self._bound_info = {}      # key -> solver status / failure reason of the bound
         self._eval_cache = {}
         self._screen_cache = {}    # one-restart results that fell below a floor
         self._confirm_cache = {}   # (key, n_extra) -> confirmed result
@@ -126,7 +127,17 @@ class SetEvaluator:
                            registry=self.registry, max_ref_tries=self.max_ref_tries,
                            rng=self._rng(key, 1), rows=self.rows, sites=self.sites)
             self._bound_cache[key] = (r['status'], r['bound'], r['reference'])
+            self._bound_info[key] = dict(solver_status=r.get('solver_status'),
+                                         reason=r.get('reason'))
         return self._bound_cache[key]
+
+    def bound_info(self, active):
+        """{'solver_status', 'reason'} of the bound solve for `active`
+        (after bound(active)): 'optimal_inaccurate' means the SDP was solved
+        only at relaxed tolerances (sdp_theta_optimizer._solve), and callers
+        pruning on it pad it (branch_and_bound.padded_leaf_bound); 'reason'
+        says why a non-'bounded' status arose. Empty dict if unknown."""
+        return self._bound_info.get(tuple(sorted(int(i) for i in active)), {})
 
     def evaluate(self, active, stop_below=None):
         """dict(lambda_min, theta, t, gap, screened) for `active`, or
