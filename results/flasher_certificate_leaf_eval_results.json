@@ -1,0 +1,62 @@
+{
+ "args": {
+  "results": "C:\\Users\\craftyb\\Documents\\GitHub\\Origami_Sensitivity_Analysis\\results\\flasher_bnb_certify_results.json",
+  "top": 1,
+  "extra_restarts": 15,
+  "ref_lambda": 0.0008571,
+  "threads": 7,
+  "seed": 31,
+  "margin": 0.0003
+ },
+ "sets": [
+  {
+   "active": [
+    0,
+    2,
+    4,
+    7,
+    8,
+    10,
+    11,
+    12,
+    14,
+    16,
+    17,
+    18,
+    21,
+    22,
+    23
+   ],
+   "label": "certificate leaf",
+   "certificate_bound": 0.001437783974684684,
+   "bound_status": "bounded",
+   "bound": 0.001437783974684684,
+   "bound_solver_status": "optimal",
+   "feasible": true,
+   "lambda_min_best_of_5": 0.000927335616620716,
+   "lambda_min": 0.0009337188392825276,
+   "n_restarts": 20,
+   "theta": [
+    2.0200921687675866,
+    1.2894049374490197,
+    0.8578505545974127,
+    1.2816539740381687,
+    2.803988740822571,
+    0.5268527896105406,
+    0.8882185180419042,
+    0.6742552038919118,
+    0.9532228123897742,
+    0.3984167090116902,
+    2.619371013844091,
+    0.25649242442559184,
+    1.8602192105945372,
+    2.221565840043836,
+    0.8770427261250938
+   ],
+   "bound_over_achieved": 1.53984680847768,
+   "vs_reference": 1.08939311548539,
+   "confirm_error": null,
+   "elapsed_sec": 870.8424781999784
+  }
+ ]
+}

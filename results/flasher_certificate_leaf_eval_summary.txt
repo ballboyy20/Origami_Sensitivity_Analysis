@@ -1,0 +1,8 @@
+Flasher certificate-leaf evaluation: 1 set(s), best of 20 restarts (5 + 15); MOSEK (7 threads), bound margin 3e-04, seed 31; reference value 8.5710e-04
+==============================================================================
+certificate leaf [0, 2, 4, 7, 8, 10, 11, 12, 14, 16, 17, 18, 21, 22, 23] (P0-P1:2 P0-P4:1 P0-H:2 P1-P4':2 P1-P2:2 P1-P3:2 P2-P3':1 P3-P4:3)
+   bound 1.437784e-03 (optimal, 1s); certificate search had 1.437784e-03
+   best of 5:  9.273356e-04 (108.2% of reference), 228s
+   best of 20: 9.337188e-04 (108.9% of reference, +8.9%); bound / achieved 1.540; 871s
+==============================================================================
+Better than the reference 8.5710e-04: [0, 2, 4, 7, 8, 10, 11, 12, 14, 16, 17, 18, 21, 22, 23] 9.337188e-04 (+8.9%)
