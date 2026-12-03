@@ -1,0 +1,8 @@
+Full flasher B&B, part 'certify': hub + 5 gores, 26 bodies, target rank 150, 24 orbit sites (cyclic, tied angles); MOSEK (7 threads), bound margin 3e-04, cap 50.0 h
+Creases per gore (3 sites each, site = 3 * crease + j): P0-P1, P0-P4, P0-H, P1-P4', P1-P2, P1-P3, P2-P3', P3-P4
+==============================================================================
+Certificate search: threshold rises from 1.300e-03; reference design value 8.5710e-04; checkpoint C:\Users\craftyb\Documents\GitHub\Origami_Sensitivity_Analysis\results\flasher_bnb_certify_checkpoint.json every 10 min
+   COMPLETE: certified upper bound 1.437784e-03 (+67.7% vs. reference); 262s this session, 262s total, open 0% of designs
+   nodes 95; pruned bound/rank/cut 37/1/0; leaves 10 (pruned by bound 4, infeasible 5, above threshold 1); SDP errors: nodes 0, leaves 0; bounds at relaxed tolerance (padded 1%): nodes 30, leaves 0
+   leaves above the threshold (top 20 of 1):
+      1.437784e-03 [0, 2, 4, 7, 8, 10, 11, 12, 14, 16, 17, 18, 21, 22, 23] (P0-P1:2 P0-P4:1 P0-H:2 P1-P4':2 P1-P2:2 P1-P3:2 P2-P3':1 P3-P4:3)

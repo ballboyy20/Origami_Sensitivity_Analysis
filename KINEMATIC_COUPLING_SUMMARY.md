@@ -1,6 +1,6 @@
 # Kinematic Coupling Placement — Findings & Roadmap
 
-Branch: `Kinematic-Coupling-Placement`. Last updated: 2026-12-01.
+Branch: `Kinematic-Coupling-Placement`. Last updated: 2026-12-02.
 
 This document tracks the coupling *placement* and *orientation*
 optimization work (`RigidBodyModel.py`, `coupling_optimizer.py`, and
@@ -82,11 +82,14 @@ validated soundly, and reported honestly.
   best-of-5 is ~8.15e-4, +3%) (§7.20). Because one evaluation is only
   good to ~±5% here, swap search now confirms a move with 10 extra
   restarts and needs a 2% gain; a swap-only run from that design is
-  ready for the lab machine (§7.20). **A complete flasher B&B is out of
-  reach**: a 1,000-set bound sample puts the floor at ~389 days, and the
-  certificate it could give is ≥ 54.6% above the best design anyway.
-  The plan is now a heuristic design plus a separate bound-only
-  certificate search (§7.20).
+  ready for the lab machine (§7.20). A complete flasher B&B that
+  evaluates leaves is out of reach (a 1,000-set bound sample puts the
+  floor at ~389 days), so the design is heuristic, and the certificate
+  comes from a separate bound-only search. **That search finished in
+  262 s (2026-12-02): every all-V design has λ_min ≤ 1.4378e-3, +67.7%
+  over the best known 8.571e-4.** The bound is valid but wide, most
+  likely loose bounds rather than better designs; the one leaf that
+  sets it has not been evaluated yet (§7.20).
 - **Soundness flag resolved: solver tolerance, not a modelling error**
   (§7.18). On the single gore, default Clarabel returns
   "optimal_inaccurate" on 212 of 216 sets and underestimates the bound by
@@ -1988,15 +1991,50 @@ all pass; A–G unchanged and pass):
 `flasher_bnb.py certify` plumbing (fresh, refusal, resume, log append,
 missing level checkpoint) checked with mocked MOSEK and B&B.
 
-**Planned run** (lab machine): `python -u flasher_bnb.py certify
---certify-start 1.3e-3 --max-hours 72`, then `--resume` with the same
-arguments if the cap or a crash stops it. A start near the sample's
-largest leaf bound (1.325e-3, §7.20) lets node bounds prune from the
-first node. Any start is valid; the outcome is either "≤ 1.3e-3" or the
-list of designs above it. Watch "open %" in the first hour.
+**Certificate run (2026-12-02): every all-V flasher design has λ_min ≤
+1.4378e-3, certified, in 262 s.** Command: `python -u flasher_bnb.py
+certify --certify-start 1.3e-3 --max-hours 50` (MOSEK, 7 threads,
+margin 3e-4). Starting near the sample's largest leaf bound (1.325e-3)
+lets node bounds prune from the first node; any start is valid.
+
+- **Complete**: 0% of designs open, 0 SDP failures (nodes or leaves),
+  no checkpoint resume needed. 95 nodes: 37 pruned by bound, 1 by rank;
+  10 leaves (4 pruned by bound, 5 infeasible, 1 above the threshold).
+- **One leaf set the certificate**: `[0,2,4,7,8,10,11,12,14,16,17,18,
+  21,22,23]` (P0-P1:2 P0-P4:1 P0-H:2 P1-P4':2 P1-P2:2 P1-P3:2 P2-P3':1
+  P3-P4:3), bound 1.437784e-3, reached at node 82. With the threshold
+  there, every remaining node was pruned. Its leaf solve was exact (0
+  leaves padded). It lies above the sample's largest bound (1.325e-3),
+  as expected: the sample saw only 668 of ~873,000 full-rank sets.
+- **Relaxed-tolerance retries are common here**: 30 node bounds got the
+  1% pad, about half of the node solves (all-V design search: ~15%,
+  §7.20). The certificate leaf was not one of them.
+- **Gap: +67.7%** over the best known design (8.571e-4, best of 20
+  restarts). Valid but wide. Most of it is likely bound looseness, not
+  better designs: evaluated leaves in the B&B runs have bound / achieved
+  ≈ 1.39 at the median, and the certificate leaf has never been
+  evaluated.
+- **This replaces the "~389 days" conclusion above.** That floor was for
+  a B&B that evaluates every leaf whose bound beats the incumbent. A
+  bound-only search with a high threshold prunes large subtrees at the
+  node level and never evaluates anything, so it is cheap. Its
+  certificate is at least as tight as that complete B&B's would have
+  been.
+
+**Next** (not yet run):
+1. Evaluate the certificate leaf (best of 5, ~7 min). If it beats
+   8.571e-4 it is a new best design; if it is well below its bound, that
+   confirms the gap is bound looseness.
+2. A fixed-level run, `--level 1.2e-3` (sampler: ~3.6% of full-rank
+   sets, ~31,000 leaves at ~1.3 s, at most about half a day), lists every
+   design that could still beat the best by ≥ 40%. Evaluating its top
+   leaves narrows the gap from the design side; only tighter leaf bounds
+   (§2.6, §7.11–§7.12) can narrow it from the bound side.
 
 Results: `results/flasher_bnb_{allv,mixed}_{results.json,summary.txt}`
-and `.log`.
+and `.log`; certificate: `results/flasher_bnb_certify_{summary.txt,
+results.json}`, `.log` and `_checkpoint.json` (a fresh `certify` run
+with the same arguments refuses to start while the checkpoint exists).
 
 ---
 

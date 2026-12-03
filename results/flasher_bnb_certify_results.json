@@ -1,0 +1,88 @@
+{
+ "part": "certify",
+ "level": null,
+ "certify_start": 0.0013,
+ "ref_lambda": 0.0008571,
+ "bnb": {
+  "certify": "max",
+  "certify_start": 0.0013,
+  "active": null,
+  "lambda_min": 0.0,
+  "certified_upper_bound": 0.001437783974684684,
+  "anytime_upper_bound": 0.001437783974684684,
+  "open_bound": 0.0,
+  "complete": true,
+  "stats": {
+   "nodes": 95,
+   "pruned_cardinality": 0,
+   "pruned_cut": 0,
+   "pruned_symmetry": 0,
+   "pruned_rank": 1,
+   "pruned_bound": 37,
+   "sdp_errors": 0,
+   "sdp_relaxed": 30,
+   "leaves_sdp_errors": 0,
+   "leaves": 10,
+   "leaves_pruned_bound": 4,
+   "leaves_infeasible": 5,
+   "leaves_evaluated": 0,
+   "incumbent_updates": 0,
+   "leaves_screened": 0,
+   "screen_rechecked": 0,
+   "screen_recheck_updates": 0,
+   "leaves_eval_errors": 0,
+   "leaves_relaxed": 0
+  },
+  "threshold_trace": [
+   {
+    "node": 82,
+    "threshold": 0.001437783974684684,
+    "active": [
+     0,
+     2,
+     4,
+     7,
+     8,
+     10,
+     11,
+     12,
+     14,
+     16,
+     17,
+     18,
+     21,
+     22,
+     23
+    ],
+    "elapsed_sec": 261.60966099996585
+   }
+  ],
+  "leaves_above": [
+   {
+    "active": [
+     0,
+     2,
+     4,
+     7,
+     8,
+     10,
+     11,
+     12,
+     14,
+     16,
+     17,
+     18,
+     21,
+     22,
+     23
+    ],
+    "bound": 0.001437783974684684
+   }
+  ],
+  "leaf_sdp_errors": [],
+  "n_designs": 1307504,
+  "open_fraction": 0.0,
+  "elapsed_sec": 261.6123658999568,
+  "elapsed_total_sec": 261.6123663999606
+ }
+}
